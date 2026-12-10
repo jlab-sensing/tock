@@ -29,6 +29,7 @@ use kernel::grant::UpcallCount;
 use kernel::grant::{AllowRoCount, AllowRwCount, Grant};
 use kernel::hil::sdi12;
 use kernel::hil::sdi12::TransmitClient;
+use kernel::hil::time::{Alarm, AlarmClient, ConvertTicks};
 use kernel::processbuffer::ReadableProcessBuffer;
 use kernel::processbuffer::WriteableProcessBuffer;
 use kernel::syscall::{CommandReturn, SyscallDriver};
@@ -37,6 +38,13 @@ use kernel::utilities::cells::TakeCell;
 use kernel::ProcessId;
 
 pub const DRIVER_NUM: usize = driver::NUM::Sdi12Ents as usize;
+
+/// Longest time a receive may stay pending before it is aborted, measured from
+/// the `Read` command. A sensor that never answers would otherwise keep the
+/// receive (and the only kernel receive buffer) pending forever, so every later
+/// `Read` fails, even from a restarted process. A full `D0!` response takes
+/// about 0.3 s at 1200 baud.
+const RX_TIMEOUT_MS: u32 = 1500;
 
 pub enum Sdi12Status {
     Sdi12Ok = 0,
@@ -84,11 +92,13 @@ mod rw_allow {
     pub const COUNT: u8 = 1;
 }
 
-pub struct Sdi12Ents<'a, S: sdi12::Transmit<'a> + sdi12::Receive<'a>> {
+pub struct Sdi12Ents<'a, S: sdi12::Transmit<'a> + sdi12::Receive<'a>, A: Alarm<'a>> {
     state: Cell<State>,
     tx_buffer: TakeCell<'static, [u8]>,
     rx_buffer: TakeCell<'static, [u8]>,
     sdi12: &'a S,
+    /// Aborts a receive that does not finish within `RX_TIMEOUT_MS`.
+    alarm: &'a A,
     grant: Grant<
         App,
         UpcallCount<{ upcall::COUNT }>,
@@ -107,23 +117,25 @@ pub struct Sdi12Ents<'a, S: sdi12::Transmit<'a> + sdi12::Receive<'a>> {
 #[derive(Default)]
 pub struct App;
 
-impl<'a, S: sdi12::Transmit<'a> + sdi12::Receive<'a>> Sdi12Ents<'a, S> {
+impl<'a, S: sdi12::Transmit<'a> + sdi12::Receive<'a>, A: Alarm<'a>> Sdi12Ents<'a, S, A> {
     pub fn new(
         tx_buffer: &'static mut [u8],
         rx_buffer: &'static mut [u8],
         sdi12: &'a S,
+        alarm: &'a A,
         grant: Grant<
             App,
             UpcallCount<{ upcall::COUNT }>,
             AllowRoCount<{ ro_allow::COUNT }>,
             AllowRwCount<{ rw_allow::COUNT }>,
         >,
-    ) -> Sdi12Ents<'a, S> {
+    ) -> Sdi12Ents<'a, S, A> {
         Sdi12Ents {
             state: Cell::new(State::Idle),
             tx_buffer: TakeCell::new(tx_buffer),
             rx_buffer: TakeCell::new(rx_buffer),
             sdi12,
+            alarm,
             grant,
             tx_in_progress: OptionalCell::empty(),
             rx_in_progress: OptionalCell::empty(),
@@ -167,6 +179,25 @@ impl<'a, S: sdi12::Transmit<'a> + sdi12::Receive<'a>> Sdi12Ents<'a, S> {
      * @return   Sdi12Status
      ******************************************************************************
      */
+    /// Ends the current receive: stop the timeout and tell the process that
+    /// started it, with the bytes copied to its buffer so far.
+    fn finish_receive(&self, status: Result<(), ErrorCode>) {
+        self.state.set(State::Idle);
+
+        // The receive is over, so the timeout is no longer needed
+        let _ = self.alarm.disarm();
+
+        let count = self.rx_count.get();
+        self.rx_in_progress.take().map(|processid| {
+            let _ = self.grant.enter(processid, |_app, kernel_data| {
+                let _ = kernel_data.schedule_upcall(
+                    upcall::SDI12_RX,
+                    (kernel::errorcode::into_statuscode(status), count, 0),
+                );
+            });
+        });
+    }
+
     pub fn sdi12_start_receive(&self, size: usize) -> Result<Sdi12Status, Sdi12Status> {
         // take a kernel rx buffer
         if let Some(buf) = self.rx_buffer.take() {
@@ -199,9 +230,10 @@ enum_from_primitive! {
     }
 }
 
-impl<'a, S> SyscallDriver for Sdi12Ents<'a, S>
+impl<'a, S, A> SyscallDriver for Sdi12Ents<'a, S, A>
 where
     S: sdi12::Transmit<'a> + sdi12::Receive<'a>,
+    A: Alarm<'a>,
 {
     fn command(
         &self,
@@ -257,13 +289,26 @@ where
                     if data2 == 0 {
                         return CommandReturn::failure(ErrorCode::INVAL);
                     }
+                    // A receive is still pending, e.g. from a process that was
+                    // restarted while waiting for a sensor. The timeout below
+                    // ends it, so ask the caller to try again later.
+                    if self.rx_in_progress.is_some() {
+                        return CommandReturn::failure(ErrorCode::BUSY);
+                    }
                     self.rx_in_progress.set(processid);
                     self.rx_count.set(0);
                     self.rx_max.set(data2);
 
                     // start receive and record process
                     match self.sdi12_start_receive(1) {
-                        Ok(_) => CommandReturn::success(),
+                        Ok(_) => {
+                            // Abort the receive if the response never ends
+                            self.alarm.set_alarm(
+                                self.alarm.now(),
+                                self.alarm.ticks_from_ms(RX_TIMEOUT_MS),
+                            );
+                            CommandReturn::success()
+                        }
                         Err(_) => {
                             self.rx_in_progress.clear();
                             CommandReturn::failure(ErrorCode::FAIL)
@@ -283,7 +328,9 @@ where
     }
 }
 
-impl<'a, S: sdi12::Transmit<'a> + sdi12::Receive<'a>> TransmitClient for Sdi12Ents<'a, S> {
+impl<'a, S: sdi12::Transmit<'a> + sdi12::Receive<'a>, A: Alarm<'a>> TransmitClient
+    for Sdi12Ents<'a, S, A>
+{
     fn transmitted_buffer(
         &self,
         buffer: &'static mut [u8],
@@ -306,7 +353,9 @@ impl<'a, S: sdi12::Transmit<'a> + sdi12::Receive<'a>> TransmitClient for Sdi12En
     }
 }
 
-impl<'a, S: sdi12::Transmit<'a> + sdi12::Receive<'a>> sdi12::ReceiveClient for Sdi12Ents<'a, S> {
+impl<'a, S: sdi12::Transmit<'a> + sdi12::Receive<'a>, A: Alarm<'a>> sdi12::ReceiveClient
+    for Sdi12Ents<'a, S, A>
+{
     fn receive_buffer(
         &self,
         buffer: &'static mut [u8],
@@ -357,17 +406,29 @@ impl<'a, S: sdi12::Transmit<'a> + sdi12::Receive<'a>> sdi12::ReceiveClient for S
             self.rx_buffer.replace(buffer);
         }
 
-        self.state.set(State::Idle);
+        self.finish_receive(status);
+    }
+}
 
-        // Schedule upcall to notify userspace
-        let count = self.rx_count.get();
-        self.rx_in_progress.take().map(|processid| {
-            let _ = self.grant.enter(processid, |_app, kernel_data| {
-                let _ = kernel_data.schedule_upcall(
-                    upcall::SDI12_RX,
-                    (kernel::errorcode::into_statuscode(status), count, 0),
-                );
-            });
-        });
+impl<'a, S: sdi12::Transmit<'a> + sdi12::Receive<'a>, A: Alarm<'a>> AlarmClient
+    for Sdi12Ents<'a, S, A>
+{
+    fn alarm(&self) {
+        // The response did not finish in time. Abort the pending receive: the
+        // buffer is returned through `receive_buffer` with `Err(CANCEL)`, which
+        // frees the receive buffer and tells userspace the read failed.
+        if self.rx_in_progress.is_some() {
+            match self.sdi12.receive_abort() {
+                // Abort started, `receive_buffer` finishes the receive
+                Err(ErrorCode::BUSY) => {}
+                // Nothing was pending, so no callback will come: finish here
+                // rather than leave the driver stuck as busy
+                Ok(()) => self.finish_receive(Err(ErrorCode::CANCEL)),
+                // Could not cancel, try again later
+                Err(_) => self
+                    .alarm
+                    .set_alarm(self.alarm.now(), self.alarm.ticks_from_ms(RX_TIMEOUT_MS)),
+            }
+        }
     }
 }

@@ -48,12 +48,12 @@ macro_rules! sdi12_component_static {
 
 #[macro_export]
 macro_rules! sdi12_ents_static {
-    ($S:ty $(,)?) => {{
+    ($S:ty, $A:ty $(,)?) => {{
         use capsules_extra::sdi12_ents::Sdi12Ents;
         let _tx_buf = kernel::static_init!([u8; 64], [0; 64]);
         let _rx_buf = kernel::static_init!([u8; 64], [0; 64]);
         let sdi12_ents = kernel::static_init!(
-            core::mem::MaybeUninit<Sdi12Ents<'static, $S>>,
+            core::mem::MaybeUninit<Sdi12Ents<'static, $S, $A>>,
             core::mem::MaybeUninit::uninit()
         );
         (sdi12_ents, _tx_buf, _rx_buf)
@@ -67,18 +67,20 @@ macro_rules! sdi12_ents_static {
 ///
 /// Note: The caller must ensure the returned pointer is stored in static memory
 /// and lives for the entire program lifetime.
-pub fn init_sdi12_ents<'a, S>(
+pub fn init_sdi12_ents<'a, S, A>(
     board_kernel: &'static kernel::Kernel,
     driver_num: usize,
     sdi12_driver: &'a S,
+    alarm: &'a A,
     (sdi12_ents, tx_buffer, rx_buffer): (
-        &'static mut MaybeUninit<Sdi12Ents<'a, S>>,
+        &'static mut MaybeUninit<Sdi12Ents<'a, S, A>>,
         &'static mut [u8; 64],
         &'static mut [u8; 64],
     ),
-) -> &'static Sdi12Ents<'a, S>
+) -> &'static Sdi12Ents<'a, S, A>
 where
     S: hil::sdi12::Transmit<'a> + hil::sdi12::Receive<'a>,
+    A: hil::time::Alarm<'a>,
 {
     let sdi12_grant_cap = create_capability!(capabilities::MemoryAllocationCapability);
     let sdi12_driver_process_grant = board_kernel.create_grant(driver_num, &sdi12_grant_cap);
@@ -87,11 +89,14 @@ where
         tx_buffer,
         rx_buffer,
         sdi12_driver,
+        alarm,
         sdi12_driver_process_grant,
     ));
 
     sdi12_driver.set_transmit_client(sdi12_ents_ref);
     sdi12_driver.set_receive_client(sdi12_ents_ref);
+    // The capsule aborts a receive that does not finish in time
+    alarm.set_alarm_client(sdi12_ents_ref);
 
     sdi12_ents_ref
 }

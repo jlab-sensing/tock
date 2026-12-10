@@ -32,6 +32,16 @@ pub trait Receive<'a> {
     ) -> Result<(), (ErrorCode, &'static mut [u8])>;
 
     fn set_receive_client(&self, client: &'a dyn ReceiveClient);
+
+    /// Cancel an outstanding receive, e.g. because the sensor never answered.
+    ///
+    /// Returns `Ok(())` if there was nothing to abort, in which case no
+    /// callback is generated. Returns `Err(BUSY)` if the abort was started, and
+    /// the buffer is then handed back through
+    /// [`ReceiveClient::receive_buffer`] with `Err(CANCEL)`. `Err(FAIL)` means
+    /// the receive could not be cancelled and the callback arrives when it
+    /// finishes on its own.
+    fn receive_abort(&self) -> Result<(), ErrorCode>;
 }
 
 pub trait ReceiveClient {

@@ -133,6 +133,7 @@ struct LoraE5Mini {
             stm32wle5jc::usart::Usart<'static>,
             VirtualMuxAlarm<'static, stm32wle5jc::tim2::Tim2<'static>>,
         >,
+        VirtualMuxAlarm<'static, stm32wle5jc::tim2::Tim2<'static>>,
     >,
     app_software_watchdog: &'static AppSoftwareWatchdog,
 }
@@ -612,16 +613,26 @@ pub unsafe fn main() {
     base_peripherals.usart2.set_transmit_client(sdi12_driver);
     base_peripherals.usart2.set_receive_client(sdi12_driver);
 
+    // Alarm for the SDI-12 receive timeout. The driver above already uses
+    // `virtual_alarm` as its own alarm client, so the capsule needs its own.
+    let sdi12_rx_alarm = static_init!(
+        VirtualMuxAlarm<'static, stm32wle5jc::tim2::Tim2<'static>>,
+        VirtualMuxAlarm::new(mux_alarm)
+    );
+    sdi12_rx_alarm.setup();
+
     let sdi12_ents = components::sdi12::init_sdi12_ents(
         board_kernel,
         capsules_extra::sdi12_ents::DRIVER_NUM,
         sdi12_driver,
+        sdi12_rx_alarm,
         components::sdi12_ents_static!(
             stm32wle5jc::sdi12::Sdi12<
                 'static,
                 stm32wle5jc::usart::Usart<'static>,
                 VirtualMuxAlarm<'static, stm32wle5jc::tim2::Tim2<'static>>,
             >,
+            VirtualMuxAlarm<'static, stm32wle5jc::tim2::Tim2<'static>>,
         ),
     );
 

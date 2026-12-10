@@ -113,6 +113,12 @@ impl<'a, U: Uart<'a>, A: Alarm<'a>> sdi12::Receive<'a> for Sdi12<'a, U, A> {
     fn set_receive_client(&self, client: &'a dyn sdi12::ReceiveClient) {
         self.rx_client.set(client);
     }
+
+    fn receive_abort(&self) -> Result<(), ErrorCode> {
+        // The UART hands the buffer back with `Err(CANCEL)`, which is passed
+        // on to the receive client from `received_buffer`.
+        self.uart.receive_abort()
+    }
 }
 
 impl<'a, U: Uart<'a>, A: Alarm<'a>> AlarmClient for Sdi12<'a, U, A> {
